@@ -1,0 +1,298 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+import '../models/app_config.dart';
+
+class WebGitPublishService {
+  static const _defaultTimeout = Duration(minutes: 3);
+
+  Future<void> commitAndPush({
+    required AppConfig config,
+    required String commitMessage,
+    String? tagName,
+    String? tagMessage,
+    required void Function(String message) onLog,
+  }) async {
+    final repositoryDir = config.webProjectDirectory.trim();
+    if (repositoryDir.isEmpty) {
+      throw Exception('Pasta do projeto Web nao configurada.');
+    }
+
+    final dir = Directory(repositoryDir);
+    if (!await dir.exists()) {
+      throw Exception('Pasta do projeto Web nao encontrada: $repositoryDir');
+    }
+
+    final gitDir = Directory(p.join(repositoryDir, '.git'));
+    if (!await gitDir.exists()) {
+      throw Exception('Repositorio Git nao encontrado em: $repositoryDir');
+    }
+
+    final gitPath = await _resolveGitPath();
+    if (gitPath == null) {
+      throw Exception('Git nao encontrado. Instale o Git ou adicione no PATH.');
+    }
+
+    final message = commitMessage.trim().isEmpty
+        ? 'Atualizacao Web'
+        : commitMessage.trim();
+
+    onLog('Repositorio alvo do Git (Web): $repositoryDir');
+    onLog('Usando Git: $gitPath');
+
+    onLog('Git 1/4: adicionando alteracoes (git add -A)');
+    await _runGit(
+      gitPath: gitPath,
+      projectDirectory: repositoryDir,
+      args: ['add', '-A'],
+      onLog: onLog,
+    );
+
+    onLog('Git 2/4: verificando alteracoes pendentes');
+    final hasChanges = await _hasStagedOrWorkingChanges(
+      gitPath: gitPath,
+      projectDirectory: repositoryDir,
+      onLog: onLog,
+    );
+    final normalizedTagName = _normalizeTagName(tagName);
+    final wantsTag = normalizedTagName.isNotEmpty;
+
+    if (!hasChanges && !wantsTag) {
+      onLog('Nenhuma alteracao para commit no projeto Web.');
+      return;
+    }
+
+    if (hasChanges) {
+      onLog('Git 3/4: criando commit');
+      await _runGit(
+        gitPath: gitPath,
+        projectDirectory: repositoryDir,
+        args: ['commit', '-m', message],
+        onLog: onLog,
+      );
+    } else {
+      onLog('Git 3/4: sem alteracoes para commit (seguindo para tag/release)');
+    }
+
+    onLog('Git 4/4: enviando para remoto (git push --verbose)');
+    await _runGit(
+      gitPath: gitPath,
+      projectDirectory: repositoryDir,
+      args: ['push', '--verbose'],
+      onLog: onLog,
+      timeout: const Duration(minutes: 5),
+    );
+
+    if (!wantsTag) {
+      return;
+    }
+
+    final normalizedTagMessage = tagMessage == null || tagMessage.trim().isEmpty
+        ? message
+        : tagMessage.trim();
+    final exists = await _tagExists(
+      gitPath: gitPath,
+      projectDirectory: repositoryDir,
+      tagName: normalizedTagName,
+    );
+    if (exists) {
+      onLog('Tag $normalizedTagName ja existe. Pulando criacao.');
+    } else {
+      onLog('Git tag/release: criando tag $normalizedTagName');
+      await _runGit(
+        gitPath: gitPath,
+        projectDirectory: repositoryDir,
+        args: ['tag', '-a', normalizedTagName, '-m', normalizedTagMessage],
+        onLog: onLog,
+      );
+    }
+
+    onLog('Git tag/release: enviando tag $normalizedTagName');
+    await _runGit(
+      gitPath: gitPath,
+      projectDirectory: repositoryDir,
+      args: ['push', 'origin', normalizedTagName],
+      onLog: onLog,
+      timeout: const Duration(minutes: 5),
+    );
+  }
+
+  Future<bool> _hasStagedOrWorkingChanges({
+    required String gitPath,
+    required String projectDirectory,
+    required void Function(String message) onLog,
+  }) async {
+    final process = await Process.start(
+      gitPath,
+      ['status', '--porcelain'],
+      workingDirectory: projectDirectory,
+      runInShell: false,
+      environment: _gitEnvironment(),
+    );
+
+    final stdoutBuffer = StringBuffer();
+    final stderrBuffer = StringBuffer();
+
+    process.stdout
+        .transform(SystemEncoding().decoder)
+        .transform(const LineSplitter())
+        .listen((line) {
+          stdoutBuffer.writeln(line);
+          onLog('[git-web] $line');
+        });
+    process.stderr
+        .transform(SystemEncoding().decoder)
+        .transform(const LineSplitter())
+        .listen((line) {
+          stderrBuffer.writeln(line);
+          onLog('[git-web] $line');
+        });
+
+    final exitCode = await process.exitCode.timeout(
+      _defaultTimeout,
+      onTimeout: () {
+        process.kill(ProcessSignal.sigterm);
+        throw TimeoutException('Timeout ao executar git status.');
+      },
+    );
+
+    if (exitCode != 0) {
+      final error = stderrBuffer.toString().trim();
+      throw Exception(
+        error.isEmpty
+            ? 'Falha ao verificar status do git (codigo $exitCode).'
+            : error,
+      );
+    }
+
+    return stdoutBuffer.toString().trim().isNotEmpty;
+  }
+
+  Future<void> _runGit({
+    required String gitPath,
+    required String projectDirectory,
+    required List<String> args,
+    required void Function(String message) onLog,
+    Duration timeout = _defaultTimeout,
+  }) async {
+    onLog('[git-web] comando: git ${args.join(' ')}');
+
+    final process = await Process.start(
+      gitPath,
+      args,
+      workingDirectory: projectDirectory,
+      runInShell: false,
+      environment: _gitEnvironment(),
+    );
+
+    final stderrBuffer = StringBuffer();
+
+    process.stdout
+        .transform(SystemEncoding().decoder)
+        .transform(const LineSplitter())
+        .listen((line) => onLog('[git-web] $line'));
+    process.stderr
+        .transform(SystemEncoding().decoder)
+        .transform(const LineSplitter())
+        .listen((line) {
+          stderrBuffer.writeln(line);
+          onLog('[git-web] $line');
+        });
+
+    final exitCode = await process.exitCode.timeout(
+      timeout,
+      onTimeout: () {
+        process.kill(ProcessSignal.sigterm);
+        throw TimeoutException('Timeout ao executar git ${args.join(' ')}.');
+      },
+    );
+
+    if (exitCode != 0) {
+      final error = stderrBuffer.toString().trim();
+      throw Exception(
+        error.isEmpty
+            ? 'Comando git falhou: ${args.join(' ')} (codigo $exitCode).'
+            : error,
+      );
+    }
+  }
+
+  Future<String?> _resolveGitPath() async {
+    const common = [
+      r'C:\Program Files\Git\bin\git.exe',
+      r'C:\Program Files\Git\cmd\git.exe',
+      r'C:\Program Files (x86)\Git\bin\git.exe',
+      r'C:\Program Files (x86)\Git\cmd\git.exe',
+      r'C:\flutter\flutter\bin\mingit\cmd\git.exe',
+      r'C:\flutter\flutter\bin\mingit\mingw64\bin\git.exe',
+    ];
+
+    for (final candidate in common) {
+      if (await File(candidate).exists()) {
+        return candidate;
+      }
+    }
+
+    try {
+      final process = await Process.start('where', ['git'], runInShell: true);
+      final output = await utf8.decodeStream(process.stdout);
+      final exitCode = await process.exitCode;
+      if (exitCode != 0) {
+        return null;
+      }
+
+      final first = output
+          .split(RegExp(r'\r?\n'))
+          .map((line) => line.trim())
+          .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+
+      return first.isEmpty ? null : first;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _normalizeTagName(String? raw) {
+    final value = (raw ?? '').trim();
+    if (value.isEmpty) {
+      return '';
+    }
+    return value.startsWith('v') ? value : 'v$value';
+  }
+
+  Future<bool> _tagExists({
+    required String gitPath,
+    required String projectDirectory,
+    required String tagName,
+  }) async {
+    final process = await Process.start(
+      gitPath,
+      ['tag', '--list', tagName],
+      workingDirectory: projectDirectory,
+      runInShell: false,
+      environment: _gitEnvironment(),
+    );
+    final output = await utf8.decodeStream(process.stdout);
+    final exitCode = await process.exitCode.timeout(
+      _defaultTimeout,
+      onTimeout: () {
+        process.kill(ProcessSignal.sigterm);
+        throw TimeoutException('Timeout ao verificar tag no git.');
+      },
+    );
+    if (exitCode != 0) {
+      return false;
+    }
+    return output
+        .split(RegExp(r'\r?\n'))
+        .map((line) => line.trim())
+        .any((line) => line == tagName);
+  }
+
+  Map<String, String> _gitEnvironment() {
+    return const {'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'};
+  }
+}
