@@ -38,11 +38,13 @@ class GitReleaseService {
     onLog('Repositorio alvo do Git: $projectDirectory');
     onLog('Usando Git: $gitPath');
 
-    onLog('Git 1/3: adicionando alteracoes (git add -A)');
+    onLog(
+      'Git 1/3: adicionando arquivos de source (lib/ pubspec.yaml pubspec.lock)',
+    );
     await _runGit(
       gitPath: gitPath,
       projectDirectory: projectDirectory,
-      args: ['add', '-A'],
+      args: ['add', '--', 'lib/', 'pubspec.yaml', 'pubspec.lock'],
       onLog: onLog,
     );
 
@@ -61,46 +63,60 @@ class GitReleaseService {
     final body = updateNote.trim().isEmpty
         ? 'Atualizacao da versao $version.'
         : updateNote.trim();
-    await _runGit(
-      gitPath: gitPath,
-      projectDirectory: projectDirectory,
-      args: ['commit', '-m', version.trim(), '-m', body],
-      onLog: onLog,
+    // Mensagem vai por ARQUIVO (-F), nunca por argumento: o CreateProcess do
+    // Windows corta a linha de comando em ~32k chars, e uma nota de release
+    // longa estourava com "O nome do arquivo ou a extensão é muito grande"
+    // (aconteceu em 21/08/2026 com as notas do redesign de temas).
+    final msgFile = File(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}autotok_release_msg.txt',
     );
-
-    final tagName = 'v${version.trim()}';
-    final tagExists = await _tagExists(
-      gitPath: gitPath,
-      projectDirectory: projectDirectory,
-      tagName: tagName,
-    );
-    if (tagExists) {
-      onLog('Tag $tagName ja existe. Pulando criacao de tag.');
-    } else {
-      onLog('Git tag: criando tag $tagName');
+    await msgFile.writeAsString('${version.trim()}\n\n$body');
+    try {
       await _runGit(
         gitPath: gitPath,
         projectDirectory: projectDirectory,
-        args: ['tag', '-a', tagName, '-m', body],
+        args: ['commit', '-F', msgFile.path],
         onLog: onLog,
       );
-    }
 
-    onLog('Git push: enviando para remoto');
-    await _runGit(
-      gitPath: gitPath,
-      projectDirectory: projectDirectory,
-      args: ['push', '--verbose'],
-      onLog: onLog,
-      timeout: const Duration(minutes: 5),
-    );
-    await _runGit(
-      gitPath: gitPath,
-      projectDirectory: projectDirectory,
-      args: ['push', 'origin', tagName],
-      onLog: onLog,
-      timeout: const Duration(minutes: 5),
-    );
+      final tagName = 'v${version.trim()}';
+      final tagExists = await _tagExists(
+        gitPath: gitPath,
+        projectDirectory: projectDirectory,
+        tagName: tagName,
+      );
+      if (tagExists) {
+        onLog('Tag $tagName ja existe. Pulando criacao de tag.');
+      } else {
+        onLog('Git tag: criando tag $tagName');
+        await _runGit(
+          gitPath: gitPath,
+          projectDirectory: projectDirectory,
+          args: ['tag', '-a', tagName, '-F', msgFile.path],
+          onLog: onLog,
+        );
+      }
+
+      onLog('Git push: enviando para remoto');
+      await _runGit(
+        gitPath: gitPath,
+        projectDirectory: projectDirectory,
+        args: ['push', '--verbose'],
+        onLog: onLog,
+        timeout: const Duration(minutes: 5),
+      );
+      await _runGit(
+        gitPath: gitPath,
+        projectDirectory: projectDirectory,
+        args: ['push', 'origin', tagName],
+        onLog: onLog,
+        timeout: const Duration(minutes: 5),
+      );
+    } finally {
+      try {
+        await msgFile.delete();
+      } catch (_) {}
+    }
   }
 
   Future<bool> _hasStagedOrWorkingChanges({
@@ -218,11 +234,7 @@ class GitReleaseService {
     }
 
     try {
-      final process = await Process.start(
-        'where',
-        ['git'],
-        runInShell: true,
-      );
+      final process = await Process.start('where', ['git'], runInShell: true);
       final output = await utf8.decodeStream(process.stdout);
       final exitCode = await process.exitCode;
       if (exitCode != 0) {
@@ -231,10 +243,7 @@ class GitReleaseService {
       final first = output
           .split(RegExp(r'\r?\n'))
           .map((line) => line.trim())
-          .firstWhere(
-            (line) => line.isNotEmpty,
-            orElse: () => '',
-          );
+          .firstWhere((line) => line.isNotEmpty, orElse: () => '');
       return first.isEmpty ? null : first;
     } catch (_) {
       return null;
@@ -271,10 +280,7 @@ class GitReleaseService {
   }
 
   Map<String, String> _gitEnvironment() {
-    return const {
-      'GIT_TERMINAL_PROMPT': '0',
-      'GCM_INTERACTIVE': 'never',
-    };
+    return const {'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'};
   }
 
   Future<List<String>> _githubDesktopGitCandidates() async {
